@@ -100,4 +100,4 @@ build.cmd cable
 
 `build.cmd` fetches pinned, hash-checked JUCE and WebRTC AEC3 sources, runs the simulated room, latency, editor and state tests, and copies the plug-in to `dist`. The optional `cable` test opens all eligible VAC inputs and the default output briefly to count blocks. It requires working devices. The [release](https://github.com/lonegore/MicEchoCanceller/releases/tag/v1.0.0) includes an offline source kit with both archives.
 
-Licensed under [AGPL-3.0-only](LICENSE). See [third-party notices](NOTICE.md). VST is a trademark of Steinberg Media Technologies GmbH.
+Licensed under [AGPL-3.0-only](LICENSE). See [third-party notices](docs/NOTICE.md). VST is a trademark of Steinberg Media Technologies GmbH.

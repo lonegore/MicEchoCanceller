@@ -56,7 +56,7 @@ if(NOT remover_text MATCHES "onset_.protect" OR NOT remover_text MATCHES "pause_
     message(FATAL_ERROR "AEC3 suppressor hook no longer matches")
 endif()
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/echo_remover.cc"
-    CONTENT "#include \"${CMAKE_CURRENT_SOURCE_DIR}/Recovery.h\"\n${remover_text}" @ONLY)
+    CONTENT "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/Recovery.h\"\n${remover_text}" @ONLY)
 list(REMOVE_ITEM rtc_sources "${remover}")
 list(APPEND rtc_sources "${CMAKE_BINARY_DIR}/echo_remover.cc")
 # Recover speech before WebRTC applies its saturation and feedback limits.
@@ -76,7 +76,7 @@ if(NOT gain_text MATCHES "recoverSpeech" OR NOT gain_text MATCHES "render, upper
     message(FATAL_ERROR "AEC3 gain hook no longer matches")
 endif()
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/suppression_gain.cc"
-    CONTENT "#include \"${CMAKE_CURRENT_SOURCE_DIR}/Recovery.h\"\n${gain_text}" @ONLY)
+    CONTENT "#include \"${CMAKE_CURRENT_SOURCE_DIR}/src/Recovery.h\"\n${gain_text}" @ONLY)
 list(REMOVE_ITEM rtc_sources "${gain}")
 list(APPEND rtc_sources "${CMAKE_BINARY_DIR}/suppression_gain.cc")
 add_library(rtc STATIC ${rtc_sources})
