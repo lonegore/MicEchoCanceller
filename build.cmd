@@ -10,7 +10,8 @@ if "%1"=="cable" (
     build\check_cable.exe || exit /b 1
     exit /b 0
 )
-cmake --build build --parallel 8 --target MicEchoCanceller_VST3 check_echo check_panel || exit /b 1
+if not defined CMAKE_BUILD_PARALLEL_LEVEL set CMAKE_BUILD_PARALLEL_LEVEL=2
+cmake --build build --target MicEchoCanceller_VST3 check_echo check_panel || exit /b 1
 ctest --test-dir build --output-on-failure || exit /b 1
 if not exist dist mkdir dist
 copy /Y "build\MicEchoCanceller_artefacts\Release\VST3\Mic Echo Canceller.vst3\Contents\x86_64-win\Mic Echo Canceller.vst3" "dist\Mic Echo Canceller.vst3" || exit /b 1

@@ -12,6 +12,7 @@ struct Echo::Engine {
     webrtc::AudioBuffer capture{48000, 1, 48000, 1, 48000, 1};
     Config::LiveSuppressor live;
     Tuning current = original;
+    bool changed = false;
     std::unique_ptr<webrtc::EchoControl> aec;
     explicit Engine(int channels) : render(48000, channels, 48000, channels, 48000, channels) {
         Config config = channels == 2 ? Config::CreateDefaultMultichannelConfig() : Config{};
@@ -59,6 +60,7 @@ struct Echo::Engine {
 
 Echo::Echo(bool dual) : engine(std::make_unique<Engine>(dual ? 2 : 1)) {}
 Echo::~Echo() = default;
+void Echo::pathChanged() { engine->changed = true; }
 
 void Echo::process(const Block& reference, Block& mic, Tuning tuning, const Block* second) {
     auto& e = *engine;
@@ -74,7 +76,8 @@ void Echo::process(const Block& reference, Block& mic, Tuning tuning, const Bloc
     e.aec->AnalyzeRender(&e.render);
     e.aec->AnalyzeCapture(&e.capture);
     e.capture.SplitIntoFrequencyBands();
-    e.aec->ProcessCapture(&e.capture, false);
+    e.aec->ProcessCapture(&e.capture, e.changed);
+    e.changed = false;
     e.capture.MergeFrequencyBands();
     for (int i = 0; i < frame; ++i) {
         float sample = e.capture.channels()[0][i] / 32768.f;

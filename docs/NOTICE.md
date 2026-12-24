@@ -1,6 +1,6 @@
-# Mic Echo Canceller 1.0
+# Mic Echo Canceller 1.2.4
 
-Source and build instructions: https://github.com/lonegore/MicEchoCanceller/tree/v1.0.0
+Source and build instructions: https://github.com/lonegore/MicEchoCanceller/tree/v1.2.4
 
 This program is free software under the GNU Affero General Public License, version 3 only. It is distributed without warranty. See `LICENSE`. The release includes the corresponding source kit, including both dependency archives. The Windows ZIP includes third-party notices under `licenses/`.
 

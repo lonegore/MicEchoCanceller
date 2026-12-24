@@ -1,6 +1,7 @@
 #include "Loopback.h"
 #include <windows.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
@@ -28,7 +29,7 @@ juce::String friendlyName(IMMDevice* device) {
     return name;
 }
 
-bool readPackets(IAudioCaptureClient* capture, Reference& queue) {
+bool readPackets(IAudioCaptureClient* capture, Reference& queue, ULONGLONG& lastPacket) {
     for (;;) {
         UINT32 frames = 0;
         BYTE* data = nullptr;
@@ -36,6 +37,8 @@ bool readPackets(IAudioCaptureClient* capture, Reference& queue) {
         const auto hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
         if (hr == AUDCLNT_S_BUFFER_EMPTY) return true;
         if (FAILED(hr)) return false;
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) queue.interrupt();
+        lastPacket = GetTickCount64();
         const auto* samples = reinterpret_cast<const float*>(data);
         Echo::Block left{}, right{};
         for (UINT32 pos = 0; pos < frames; pos += Echo::frame) {
@@ -71,21 +74,28 @@ void Loopback::run() {
         if (name.isEmpty() || name.containsIgnoreCase("Virtual Audio Cable")) break;
         ComPtr<IAudioClient> client;
         ComPtr<IAudioCaptureClient> capture;
+        ComPtr<IAudioMeterInformation> meter;
         WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000*8, 8, 32, 0};
         constexpr DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         if (FAILED(output->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client)) ||
             FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, nullptr)) ||
             FAILED(client->SetEventHandle(ready)) ||
             FAILED(client->GetService(IID_PPV_ARGS(&capture))) || FAILED(client->Start())) break;
+        output->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, &meter);
         ++generation;
         online = true;
         auto check = GetTickCount64();
+        auto lastPacket = check;
         while (running && !threadShouldExit()) {
-            if (WaitForSingleObject(ready, 40) == WAIT_FAILED || !readPackets(capture.Get(), queue)) break;
+            if (WaitForSingleObject(ready, 40) == WAIT_FAILED || !readPackets(capture.Get(), queue, lastPacket)) break;
             if (GetTickCount64() - check >= 1000) {
                 ComPtr<IMMDevice> current;
                 if (defaultOutput(devices.Get(), &current) != id) break;
                 check = GetTickCount64();
+                // Idle playback can legitimately stop producing loopback packets.
+                float peak = 0;
+                if (check-lastPacket >= 1000 && meter &&
+                    SUCCEEDED(meter->GetPeakValue(&peak)) && peak > .00003f) break;
             }
         }
         online = false;

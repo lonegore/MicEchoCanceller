@@ -5,12 +5,16 @@
 class Cable final : private juce::AudioIODeviceCallback, private juce::Timer {
     std::unique_ptr<juce::AudioIODeviceType> type;
     std::unique_ptr<juce::AudioIODevice> device;
-    int retry = 0;
-    void audioDeviceAboutToStart(juce::AudioIODevice*) override {}
+    int retry = 0, missed = 0;
+    std::atomic<bool> received{false};
+    void audioDeviceAboutToStart(juce::AudioIODevice*) override { queue.interrupt(); }
     void audioDeviceStopped() override { online = false; }
     void audioDeviceIOCallbackWithContext(const float* const* input, int channels,
         float* const*, int, int size, const juce::AudioIODeviceCallbackContext&) override {
-        if (channels > 0) queue.push(input[0], input[channels > 1 ? 1 : 0], size);
+        if (channels > 0 && size > 0) {
+            queue.push(input[0], input[channels > 1 ? 1 : 0], size);
+            received = true;
+        }
     }
 
     void close() {
@@ -23,7 +27,12 @@ class Cable final : private juce::AudioIODeviceCallback, private juce::Timer {
     }
 
     void timerCallback() override {
-        if (online && device && device->isPlaying()) return;
+        // isPlaying() can stay true when the device thread stops delivering blocks.
+        if (online && device && device->isPlaying()) {
+            if (received.exchange(false)) missed = 0;
+            else if (++missed >= 6) online = false;
+            if (online) return;
+        }
         if (--retry > 0) return;
         close();
         retry = 12;
@@ -39,8 +48,11 @@ class Cable final : private juce::AudioIODeviceCallback, private juce::Timer {
             close();
             return;
         }
+        received = false;
+        missed = 0;
         device->start(this);
         online = device->isPlaying();
+        if (online) retry = 0;
     }
 
 public:

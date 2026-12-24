@@ -7,9 +7,14 @@ using namespace juce;
 constexpr Tuning initialTuning{100,100,0};
 
 struct Selection {
-    enum Mode { cables, systemMix, off };
+    enum Mode { cables, systemMix, off, cablesOff };
     Mode mode = systemMix;
     StringArray names;
+    bool enabled() const { return mode == systemMix || mode == cables; }
+    bool fromCables() const { return mode == cables || mode == cablesOff; }
+    void setSource(bool cable, bool on) {
+        mode = cable ? (on ? cables : cablesOff) : (on ? systemMix : off);
+    }
     bool operator==(const Selection&) const = default;
 };
 
@@ -56,6 +61,8 @@ public:
         updateMode();
     }
     void prepareToPlay(double rate, int) override {
+        active = false;
+        for (auto& m : meters) m = 0;
         supported = rate == 48000;
         stream = supported ? std::make_unique<Stream>() : nullptr;
         setLatencySamples(stream ? Stream::latency : 0);
@@ -85,7 +92,9 @@ public:
             stream->resetReference();
         }
         auto peak = [&] { return audio.getMagnitude(0, 0, audio.getNumSamples()); };
-        meters[0] = jmax(peak(), meters[0].load() * .94f);
+        // Same release time for variable cable callbacks and 10 ms APO blocks.
+        const auto decay = std::pow(.94f, audio.getNumSamples()/480.f);
+        meters[0] = jmax(peak(), meters[0].load() * decay);
         const auto process = [&](std::span<Reference* const> sources, bool loopback) {
             stream->process(sources, audio.getWritePointer(0),
                             audio.getNumChannels()>1 ? audio.getWritePointer(1) : nullptr,
@@ -103,8 +112,8 @@ public:
             if (guard.isLocked() && useCables) process(queues, false);
             else process({}, false);
         }
-        meters[1] = jmax(stream->level, meters[1].load() * .94f);
-        meters[2] = jmax(peak(), meters[2].load() * .94f);
+        meters[1] = jmax(stream->level, meters[1].load() * decay);
+        meters[2] = jmax(peak(), meters[2].load() * decay);
         active = stream->active;
     }
     void getStateInformation(MemoryBlock& data) override {
@@ -133,7 +142,7 @@ public:
         const auto first = String::fromUTF8(start, int(end-start));
         if (first.isNotEmpty()) choice.names.add(first);
         if (remaining > 3) {
-            if (remaining < 5 || values[3] > Selection::off) return;
+            if (remaining < 5 || values[3] > Selection::cablesOff) return;
             choice.mode = Selection::Mode(values[3]);
             for (auto* next = end+5; next < start+bytes;) {
                 const auto* stop = static_cast<const char*>(std::memchr(next, 0, start+bytes-next));
@@ -157,6 +166,7 @@ public:
     const String getProgramName(int) override { return {}; }
     void changeProgramName(int, const String&) override {}
     std::atomic<int> connectedCables{0};
+    bool russian = SystemStats::getUserLanguage()=="ru";
     Loopback systemAudio;
     std::atomic<float> meters[3]{};
     std::atomic<bool> supported{false}, active{false};

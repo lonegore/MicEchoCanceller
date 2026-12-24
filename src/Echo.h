@@ -14,6 +14,7 @@ public:
     using Block = std::array<float, frame>;
     explicit Echo(bool dual = false);
     ~Echo();
+    void pathChanged();
     void process(const Block& reference, Block& mic, Tuning tuning = original,
                  const Block* second = nullptr);
 private:

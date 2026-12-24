@@ -13,6 +13,7 @@ static bool checkStream() {
     std::array<float, 256> left{}, right{};
     left[0] = .25f;
     right[0] = -.12f;
+    right[1] = std::numeric_limits<float>::quiet_NaN();
     for (int n = 0; n < 20; ++n) {
         stream.process({}, left.data(), right.data(), 256);
         for (int i = 0; i < 256; ++i) {
@@ -126,6 +127,70 @@ static bool checkGuided(bool jump) {
     std::printf("Guided %s: speech error %.1f dB; louder echo reduction %.1f dB\n",
                 jump ? "volume" : "path",10*std::log10(error/voice),10*std::log10(before/after));
     return error < voice*.1 && after < before*.01;
+}
+
+static bool checkPauseAndResume() {
+    Reference queue;
+    Echo::Block tone{}, silence{}, l{}, r{};
+    tone.fill(.125f);
+    queue.push(silence.data(),silence.data(),480,true);
+    queue.push(tone.data(),silence.data(),480,true);
+    if (!queue.pull(l,&r) || !queue.pull(l,&r) || l!=tone || r!=silence) return false;
+    queue.push(tone.data(),tone.data(),240,true);
+    for (int i=0; i<10; ++i)
+        if (queue.pull(l,&r) || l!=silence || r!=silence) return false;
+    for (int i=0; i<2; ++i) queue.push(silence.data(),silence.data(),480,true);
+    if (!queue.pull(l,&r) || l!=silence || r!=silence) return false;
+    queue.clear();
+    Stream stream;
+    Reference* source[]{&queue};
+    for (int i=0; i<3; ++i) queue.push(tone.data(),tone.data(),480);
+    for (int i=0; i<6; ++i) stream.process(source,l.data(),nullptr,480);
+    if (!stream.active) return false;
+    for (int i=0; i<50; ++i) queue.push(tone.data(),tone.data(),480);
+    stream.process(source,l.data(),nullptr,480);
+    if (stream.active || stream.level!=0) return false;
+    for (int i=0; i<3; ++i) queue.push(tone.data(),tone.data(),480);
+    stream.process(source,l.data(),nullptr,480);
+    if (!stream.active) return false;
+    queue.interrupt();
+    stream.process(source,l.data(),nullptr,480);
+    return !stream.active && stream.level==0;
+}
+
+static bool checkQuietEcho(int hostBlock, int cableMask=0) {
+    // Same 48 kHz reference and room, independent host and playback callbacks.
+    Stream stream;
+    Reference inputs[3];
+    Reference* sources[]{inputs,inputs+1,inputs+2};
+    const bool system = cableMask==0;
+    const int count = system ? 1 : 3;
+    const int delay = system ? 1536 : 2400;
+    std::mt19937 rng(801);
+    std::uniform_real_distribution<float> sample(-.03f,.03f);
+    std::vector<float> playback[3], mic(48000*10);
+    int sent = 0;
+    double before = 0, after = 0;
+    for (int j=0; j<count; ++j) {
+        playback[j].resize(mic.size());
+        for (int t=0; t<int(mic.size()); ++t) {
+            playback[j][t] = sample(rng)*(system || (cableMask & (1<<j)));
+            if (t>=delay) mic[t] += .04f*playback[j][t-delay];
+        }
+    }
+    for (int t=384000; t<int(mic.size()); ++t) before += mic[t]*mic[t];
+    for (int t=0; t<int(mic.size()); t+=hostBlock) {
+        const int frames = std::min(hostBlock,int(mic.size())-t);
+        while (sent+480<=t+frames) {
+            for (int j=0; j<count; ++j)
+                inputs[j].push(playback[j].data()+sent,playback[j].data()+sent,480,system);
+            sent+=480;
+        }
+        stream.process({sources,size_t(count)},mic.data()+t,nullptr,frames,{100,100,0},system);
+    }
+    for (int t=384000; t<int(mic.size()); ++t) after += mic[t]*mic[t];
+    std::printf("Quiet echo, host %d, VAC mask %d: %.1f dB reduction\n",hostBlock,cableMask,10*std::log10(before/after));
+    return after < before*.01;
 }
 
 static bool checkQuietSyllable() {
@@ -281,8 +346,174 @@ static int checkRoom(int suppression) {
         || !(switched < before*.01 && tunedError < originalError*.95);
 }
 
+// A quiet speaker with reflections, and intermittent independent local sound.
+// Compare against the known local component, including the first 30 ms of each burst.
+static bool checkOverlap(float pickup, bool cables, bool drift=false, bool quietRoom=false) {
+    std::mt19937 rng(8166);
+    std::uniform_real_distribution<float> noise(-1.f,1.f);
+    Stream stream;
+    Reference refs[3];
+    Reference* inputs[]{refs,refs+1,refs+2};
+    const int count = cables ? 3 : 1;
+    constexpr int frames = Echo::frame;
+    std::vector<float> speaker(1400*frames), local(speaker.size());
+    float far[3]{}, close = 0;
+    double echo = 0, residue = 0, voice = 0, error = 0, onset = 0, onsetOut = 0;
+    for (int n=0; n<1400; ++n) {
+        Echo::Block playback[3]{}, mic{};
+        for (int i=0; i<frames; ++i) {
+            const int t = n*frames+i;
+            for (int c=0; c<count; ++c) {
+                far[c] = .86f*far[c] + .14f*noise(rng);
+                playback[c][i] = (quietRoom ? .043f : .22f)*far[c];
+                speaker[t] += playback[c][i] * (1.f-.25f*c);
+            }
+            close = .82f*close + .18f*noise(rng);
+            if (n>=600 && n<1200 && n%50<31)
+                local[t] = close*(n%50<3 || n%50>24 ? .019f : .07f);
+            // Independent device clocks and background noise at the mic.
+            const double shifted = t - (quietRoom ? 2688 : cables ? 2571 : 1167) - (drift ? t*.00004 : 0.);
+            const int q = int(shifted);
+            const auto heard = [&](int delay) {
+                return std::lerp(speaker[q-delay],speaker[q-delay+1],float(shifted-q));
+            };
+            const float gain = n<1200 ? pickup : n<1300 ? 2*pickup : 0.f;
+            const float returned = q<1211 ? 0.f : gain*(heard(0) + .45f*heard(267) - .27f*heard(1211));
+            mic[i] = local[t]+returned;
+            if (drift && n<1300) mic[i] += .00025f*noise(rng);
+            if (n>=400 && n<590) echo += returned*returned;
+        }
+        for (int c=0; c<count; ++c)
+            refs[c].push(playback[c].data(),playback[c].data(),frames,!cables);
+        stream.process({inputs,size_t(count)},mic.data(),nullptr,frames,{100,100,0},!cables);
+        for (int i=0; i<frames; ++i) {
+            const int t = n*frames+i-Stream::latency;
+            if (t<0) continue;
+            const int original = t/frames;
+            // Changing the volume is not local speech. A muted microphone
+            // must never become a second source of playback.
+            if (!std::isfinite(mic[i]) || (original>1310 && std::abs(mic[i])>1.e-6f)) return false;
+            if (original>=400 && original<590) residue += mic[i]*mic[i];
+            if (original>=600 && original<1200 && original%50<31) {
+                voice += local[t]*local[t];
+                error += (mic[i]-local[t])*(mic[i]-local[t]);
+                if (original%50<3) {
+                    onset += local[t]*local[t];
+                    onsetOut += mic[i]*local[t];
+                }
+            }
+        }
+    }
+    std::printf("%s%s pickup %.3f: attenuation %.1f dB; speech error %.1f dB; onset %.1f%%\n",
+        cables?"VAC":"System",drift?" 40 ppm":"",pickup,10*std::log10((echo+1.e-16)/(residue+1.e-16)),
+        10*std::log10(error/voice),100*onsetOut/onset);
+    return (pickup==0.f ? residue==0 : residue<echo*(quietRoom ? .1 : .002)) &&
+           error<voice*.025 && onsetOut>.8*onset && onsetOut<1.1*onset;
+}
+
+// A quiet video, mic noise comparable to the acoustic return, and independent
+// USB timing. Measure the component of the result aligned with the loudspeaker.
+static bool checkVideo(float pickup, bool bursts=false, int wordOffset=0) {
+    const bool headphones = pickup==0;
+    Stream stream;
+    Reference system;
+    Reference* sources[]{&system};
+    std::mt19937 rng(9431);
+    std::uniform_real_distribution<float> random(-1,1);
+    constexpr int frames = Echo::frame;
+    std::vector<float> playback(1600*frames), echo(playback.size()), speech(playback.size());
+    float far = 0, near = 0, background = 0;
+    double before = 0, after = 0, onset = 0, recovered = 0, words = 0, out = 0, quiet = 0, kept = 0;
+    double loudest=0, peak=0, leadPower=0, leadOutput=0, mixedEcho=0, mixedOutput=0;
+    for (int n=0; n<1600; ++n) {
+        Echo::Block ref{}, mic{};
+        for (int i=0; i<frames; ++i) {
+            const int t = n*frames+i;
+            far = .965f*far+.035f*random(rng);
+            near = .87f*near+.13f*random(rng);
+            background = .88f*background+.12f*random(rng);
+            ref[i] = playback[t] = far*(.105f+.07f*std::sin(t*.00065f))*(n%167<146);
+            // Short cuts to a much louder scene, including during local speech.
+            if (bursts && n%81<9) ref[i] = playback[t] = far*.72f;
+            const double delay = 2688 + t*.00004;
+            const int k = int(delay);
+            auto heard = [&](int d) {
+                return std::lerp(playback[t-k-d],playback[t-k-d-1],float(delay-k));
+            };
+            if (!headphones && t>5000)
+                echo[t] = pickup*(heard(0)+.65f*heard(245)-.42f*heard(891)+.31f*heard(1811));
+            const int word = (t-wordOffset)/frames;
+            if (word>=800 && word%100<40)
+                speech[t] = near*(word%100<3 || word%100>=34 ? .005f : .042f);
+            if (headphones && n<800) speech[t] = near*.002f;
+            mic[i] = speech[t]+echo[t]+.0012f*background+.00014f*random(rng);
+            if (bursts && n>=1480 && n<1500) mic[i]=0;
+        }
+        system.push(ref.data(),ref.data(),frames,true);
+        stream.process(sources,mic.data(),nullptr,frames,{100,100,0},true);
+        double input=0, output=0;
+        for (int i=0; i<frames; ++i) {
+            const int t = n*frames+i-Stream::latency;
+            if (t<300*frames) continue;
+            if (!std::isfinite(mic[i])) return false;
+            // Measure the last 40 ms of mic silence separately. A short flash
+            // of dry mic before speech is nearly invisible in a whole-file RMS.
+            const int word = (t-wordOffset)/frames;
+            if (word>=796 && word%100>=96 && word<1596) {
+                leadPower += echo[t]*echo[t];
+                leadOutput += mic[i]*mic[i];
+            }
+            if (bursts && t>=1490*frames && t<1499*frames && std::abs(mic[i])>1.e-6f) return false;
+            if (t<800*frames) {
+                before += echo[t]*echo[t];
+                input += echo[t]*echo[t];
+                output += mic[i]*mic[i];
+                after += mic[i]*echo[t];
+                quiet += speech[t]*speech[t];
+                kept += mic[i]*speech[t];
+            } else {
+                words += speech[t]*speech[t];
+                out += mic[i]*speech[t];
+                if (word%100<3) {
+                    onset += speech[t]*speech[t];
+                    recovered += mic[i]*speech[t];
+                    mixedEcho += echo[t]*echo[t];
+                    mixedOutput += (mic[i]-speech[t])*echo[t];
+                }
+            }
+        }
+        peak=std::max(peak,input);
+        loudest=std::max(loudest,output);
+    }
+    if (bursts) std::printf("Video bursts, worst 10 ms: %.1f dB\n",10*std::log10(loudest/peak));
+    if (!headphones) std::printf("Video lead-in %.1f dB; onset echo %.1f dB\n",
+        10*std::log10(leadOutput/leadPower),20*std::log10(std::abs(mixedOutput/mixedEcho)));
+    std::printf("Video %s %.3f: %.1f dB; speech %.1f%%; onset %.1f%%\n", headphones?"headphones":"speaker",pickup,
+        20*std::log10(headphones ? kept/quiet : std::abs(after/before)),100*out/words,100*recovered/onset);
+    return (!bursts || (loudest<.01*peak && leadOutput<.05*leadPower &&
+                        std::abs(mixedOutput)<.2*mixedEcho)) &&
+           (headphones ? kept>.7*quiet : std::abs(after)<.04*before) && out>.9*words && recovered>.8*onset;
+}
+
 int main() {
+    bool video = checkVideo(.008f);
+    video &= checkVideo(.025f);
+    video &= checkVideo(0.f);
+    video &= checkVideo(.025f,true);
+    video &= checkVideo(.025f,true,167); // Between callback boundaries.
+    video &= checkVideo(.05f,true);
+    bool overlap = true;
+    for (const float pickup : {0.f,.025f,.14f})
+        for (const bool cables : {false,true})
+            overlap &= checkOverlap(pickup,cables);
+    for (const bool cables : {false,true})
+        overlap &= checkOverlap(.14f,cables,true);
+    overlap &= checkOverlap(.025f,false,true,true);
+    bool quiet = true;
+    for (int mask : {0,1,2,4,7})
+        for (int frames : {480,256}) quiet &= checkQuietEcho(frames,mask);
     return !checkGuided(true) || !checkGuided(false) || !checkQuietSyllable()
         || !checkOnset() || !checkPauses() || !checkRecovery() || !checkStream()
-        || !checkDual(false) || !checkDual(true) || !checkMany() || checkRoom(0) || checkRoom(25);
+        || !checkDual(false) || !checkDual(true) || !checkMany() || checkRoom(0) || checkRoom(25)
+        || !quiet || !checkPauseAndResume() || !overlap || !video;
 }
